@@ -1,0 +1,181 @@
+//! JSON encoders and decoders aligned with `frontend/src/types.ts`.
+
+import std.json
+
+fun DocSummaryToJson(doc: DocSummary) -> json.JsonValue {
+	let m: Map[String, json.JsonValue] = [:]
+	m.Set("id", json.JsonValue.Int(doc.id))
+	m.Set("title", json.JsonValue.Str(doc.title))
+	m.Set("path", json.JsonValue.Str(doc.path))
+	m.Set("chars", json.JsonValue.Int(doc.chars))
+	m.Set("chunks", json.JsonValue.Int(doc.chunks))
+	json.JsonValue.Obj(m)
+}
+
+fun DocSummaryListToJson(docs: List[DocSummary]) -> String {
+	let arr: List[json.JsonValue] = []
+	var i: I64 = 0
+	for i < docs.Len() {
+		arr.Push(DocSummaryToJson(docs[i]))
+		i += 1
+	}
+	json.JsonValue.Arr(arr).Stringify()
+}
+
+fun ParseDocSummaryJson(raw: String) -> ?DocSummary {
+	let parsed = match json.Parse(raw) {
+		.Ok(v) => v
+		.Err(_) => return .None
+	}
+	match parsed {
+		.Obj(m) => {
+			let id = match m.Get("id") {
+				.Some(.Int(n)) => n
+				_ => return .None
+			}
+			let title = match m.Get("title") {
+				.Some(.Str(s)) => s
+				_ => return .None
+			}
+			let docPath = match m.Get("path") {
+				.Some(.Str(s)) => s
+				_ => ""
+			}
+			let chars = match m.Get("chars") {
+				.Some(.Int(n)) => n
+				_ => 0
+			}
+			let chunks = match m.Get("chunks") {
+				.Some(.Int(n)) => n
+				_ => 0
+			}
+			.Some(DocSummary{
+				id: id
+				title: title
+				path: docPath
+				chars: chars
+				chunks: chunks
+			})
+		}
+		_ => .None
+	}
+}
+
+fun ChunkHitToJson(hit: ChunkHit) -> json.JsonValue {
+	let m: Map[String, json.JsonValue] = [:]
+	m.Set("id", json.JsonValue.Int(hit.id))
+	m.Set("docId", json.JsonValue.Int(hit.docId))
+	m.Set("title", json.JsonValue.Str(hit.title))
+	m.Set("snippet", json.JsonValue.Str(hit.snippet))
+	m.Set("score", json.JsonValue.Float(hit.score as F64))
+	json.JsonValue.Obj(m)
+}
+
+fun ChunkHitListToJson(hits: List[ChunkHit]) -> String {
+	let arr: List[json.JsonValue] = []
+	var i: I64 = 0
+	for i < hits.Len() {
+		arr.Push(ChunkHitToJson(hits[i]))
+		i += 1
+	}
+	json.JsonValue.Arr(arr).Stringify()
+}
+
+fun McpToolInfoToJson(item: McpToolInfo) -> json.JsonValue {
+	let m: Map[String, json.JsonValue] = [:]
+	m.Set("name", json.JsonValue.Str(item.name))
+	m.Set("description", json.JsonValue.Str(item.description))
+	m.Set("enabled", json.JsonValue.Bool(item.enabled))
+	m.Set("risk", json.JsonValue.Str(item.risk))
+	m.Set("calls", json.JsonValue.Int(item.calls))
+	json.JsonValue.Obj(m)
+}
+
+fun McpToolListToJson(items: List[McpToolInfo]) -> String {
+	let arr: List[json.JsonValue] = []
+	var i: I64 = 0
+	for i < items.Len() {
+		arr.Push(McpToolInfoToJson(items[i]))
+		i += 1
+	}
+	json.JsonValue.Arr(arr).Stringify()
+}
+
+fun ChatReplyToJson(reply: ChatReply) -> String {
+	let cites: List[json.JsonValue] = []
+	var i: I64 = 0
+	for i < reply.citations.Len() {
+		cites.Push(ChunkHitToJson(reply.citations[i]))
+		i += 1
+	}
+	let m: Map[String, json.JsonValue] = [:]
+	m.Set("id", json.JsonValue.Str(reply.id))
+	m.Set("role", json.JsonValue.Str(reply.role))
+	m.Set("content", json.JsonValue.Str(reply.content))
+	m.Set("citations", json.JsonValue.Arr(cites))
+	if reply.toolUsed.Len() > 0 {
+		m.Set("toolUsed", json.JsonValue.Str(reply.toolUsed))
+	}
+	m.Set("timestamp", json.JsonValue.Str(reply.timestamp))
+	json.JsonValue.Obj(m).Stringify()
+}
+
+fun DeskStatusToJson(st: DeskStatusSnapshot) -> String {
+	let caps: List[json.JsonValue] = []
+	var i: I64 = 0
+	for i < st.capabilities.Len() {
+		caps.Push(json.JsonValue.Str(st.capabilities[i]))
+		i += 1
+	}
+	let m: Map[String, json.JsonValue] = [:]
+	m.Set("version", json.JsonValue.Str(st.version))
+	m.Set("bindAddr", json.JsonValue.Str(st.bindAddr))
+	m.Set("backend", json.JsonValue.Str(st.backend))
+	m.Set("capabilities", json.JsonValue.Arr(caps))
+	m.Set("allowHttpsRemote", json.JsonValue.Bool(st.allowHttpsRemote))
+	m.Set("docCount", json.JsonValue.Int(st.docCount))
+	m.Set("vectorCount", json.JsonValue.Int(st.vectorCount))
+	m.Set("mcpEnabledCount", json.JsonValue.Int(st.mcpEnabledCount))
+	m.Set("mcpTotalCount", json.JsonValue.Int(st.mcpTotalCount))
+	json.JsonValue.Obj(m).Stringify()
+}
+
+fun StringListToJson(items: List[String]) -> String {
+	let arr: List[json.JsonValue] = []
+	var i: I64 = 0
+	for i < items.Len() {
+		arr.Push(json.JsonValue.Str(items[i]))
+		i += 1
+	}
+	json.JsonValue.Arr(arr).Stringify()
+}
+
+fun ParseJsonObject(raw: String) -> ?Map[String, json.JsonValue] {
+	let trimmed = raw.Trim()
+	if trimmed.Len() == 0 { return .Some([:]) }
+	match json.Parse(trimmed) {
+		.Ok(.Obj(m)) => .Some(m)
+		_ => .None
+	}
+}
+
+fun JsonGetString(m: Map[String, json.JsonValue], key: String, fallback: String) -> String {
+	match m.Get(key) {
+		.Some(.Str(s)) => s
+		_ => fallback
+	}
+}
+
+fun JsonGetInt(m: Map[String, json.JsonValue], key: String, fallback: I64) -> I64 {
+	match m.Get(key) {
+		.Some(.Int(n)) => n
+		_ => fallback
+	}
+}
+
+fun JsonGetBool(m: Map[String, json.JsonValue], key: String, fallback: Bool) -> Bool {
+	match m.Get(key) {
+		.Some(.Bool(b)) => b
+		_ => fallback
+	}
+}

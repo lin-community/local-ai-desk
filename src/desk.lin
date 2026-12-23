@@ -1,0 +1,170 @@
+//! Desktop shell assembly combining `grove.desktop`, `grove_webview`, and `dialogs`.
+//!
+//! Security defaults (Fail-Closed):
+//! - Grants ONLY `Capability.Dialogs` and `Capability.FsRead` (`FsWrite`, `NetHttp`, `Clipboard` denied).
+//! - Forces `WebViewConfig{ allowHttpsRemote: false }`.
+//! - Gates `dialogs.open_files` strictly behind `app.HasCapability(.Dialogs)` and returns
+//!   structured errors gracefully when native `libtinyfiledialogs` is unavailable.
+
+import dialogs
+import grove.desktop
+import grove.err
+import grove_webview
+
+/// Returns the hardened `grove_webview` configuration (`allowHttpsRemote = false`).
+pub fun BuildWebViewConfig() -> grove_webview.WebViewConfig {
+	grove_webview.WebViewConfig{
+		explicitLibraryPath: ""
+		allowHttpsRemote: false
+		allowDevTools: false
+		userAgent: "LocalAiDesk/" + VERSION
+	}
+}
+
+/// Probes host native WebView runtime availability without opening any window.
+pub fun ProbeWebViewRuntime() -> grove_webview.RuntimeStatus {
+	grove_webview.ProbeRuntimeWith(BuildWebViewConfig())
+}
+
+fun CollectGrantedCapabilities(app: desktop.DesktopApp) -> List[String] {
+	let caps: List[String] = []
+	if app.HasCapability(.Dialogs) {
+		caps.Push("dialogs")
+	}
+	if app.HasCapability(.FsRead) {
+		caps.Push("fs:read")
+	}
+	if app.HasCapability(.FsWrite) {
+		caps.Push("fs:write")
+	}
+	if app.HasCapability(.NetHttp) {
+		caps.Push("net:http")
+	}
+	if app.HasCapability(.Clipboard) {
+		caps.Push("clipboard")
+	}
+	caps
+}
+
+/// Opens a native multi-file chooser strictly gated behind `Capability.Dialogs`.
+///
+/// Returns a structured `GroveError` when denied or when `libtinyfiledialogs` is missing.
+pub fun OpenFilesWithGate(app: desktop.DesktopApp, title: String) -> List[String] ! err.GroveError {
+	if !app.HasCapability(.Dialogs) {
+		return .Err(err.GroveError.New(.InvalidInput, "dialogs.open_files", "forbidden: Capability.Dialogs not granted"))
+	}
+	let effectiveTitle = if title.Trim().Len() == 0 { "Import Local Documents" } else { title.Trim() }
+	let opts = dialogs.OpenFileOptions.New().WithTitle(effectiveTitle).WithAllowMultiple(true).AddFilter(dialogs.FileFilter.New("Documents", ["md", "txt", "json"]))
+	match dialogs.OpenFiles(opts) {
+		.Ok(paths) => .Ok(paths)
+		.Err(e) => .Err(err.GroveError.New(.Unsupported, "dialogs.open_files", e.ToString()))
+	}
+}
+
+/// Builds a `desktop.DesktopApp` with least-privilege capabilities, all IPC commands
+/// matching `frontend/src/bridge.ts`, and optional SPA static mount.
+pub fun NewDesktopAppWithSpa(desk: LocalAiDesk, spaDir: String) -> desktop.DesktopApp ! err.GroveError {
+	let wvCfg = BuildWebViewConfig()
+	var app = try desktop.DesktopApp.New(desktop.WindowOptions{
+		title: "Local AI Desk"
+		width: 1280
+		height: 820
+		minWidth: 760
+		minHeight: 520
+		resizable: true
+		debug: false
+	})
+	// Fail-Closed least-privilege grant: ONLY Dialogs and FsRead.
+	app = app.AllowCapability(.Dialogs)
+	app = app.AllowCapability(.FsRead)
+
+	let capturedDesk = desk
+	let capturedApp = app
+
+	app = try app.Command("desk.status", (_argsJson: String) => {
+		let caps = CollectGrantedCapabilities(capturedApp)
+		let snap = capturedDesk.StatusSnapshot(caps, wvCfg.allowHttpsRemote)
+		.Ok(DeskStatusToJson(snap))
+	})
+
+	app = try app.Command("rag.list", (_argsJson: String) => {
+		let docs = capturedDesk.ListDocuments()
+		.Ok(DocSummaryListToJson(docs))
+	})
+
+	app = try app.Command("rag.ingest", (argsJson: String) => {
+		let obj = match ParseJsonObject(argsJson) {
+			.Some(m) => m
+			.None => return .Err(err.GroveError.New(.InvalidInput, "rag.ingest", "args must be a JSON object"))
+		}
+		let title = JsonGetString(obj, "title", "untitled.md")
+		let docPath = JsonGetString(obj, "path", "")
+		let content = JsonGetString(obj, "content", "")
+		let doc = try capturedDesk.IngestDocument(title, docPath, content)
+		.Ok(DocSummaryToJson(doc).Stringify())
+	})
+
+	app = try app.Command("rag.search", (argsJson: String) => {
+		let obj = match ParseJsonObject(argsJson) {
+			.Some(m) => m
+			.None => return .Err(err.GroveError.New(.InvalidInput, "rag.search", "args must be a JSON object"))
+		}
+		let query = JsonGetString(obj, "query", "")
+		let topK = JsonGetInt(obj, "topK", 5)
+		let hits = try capturedDesk.SearchDocs(query, topK)
+		.Ok(ChunkHitListToJson(hits))
+	})
+
+	app = try app.Command("mcp.list", (_argsJson: String) => {
+		let tools = capturedDesk.ListMcpTools()
+		.Ok(McpToolListToJson(tools))
+	})
+
+	app = try app.Command("mcp.set_enabled", (argsJson: String) => {
+		let obj = match ParseJsonObject(argsJson) {
+			.Some(m) => m
+			.None => return .Err(err.GroveError.New(.InvalidInput, "mcp.set_enabled", "args must be a JSON object"))
+		}
+		let name = JsonGetString(obj, "name", "")
+		let enabled = JsonGetBool(obj, "enabled", false)
+		let updated = try capturedDesk.SetMcpToolEnabled(name, enabled)
+		.Ok(McpToolInfoToJson(updated).Stringify())
+	})
+
+	app = try app.Command("chat.ask", (argsJson: String) => {
+		let obj = match ParseJsonObject(argsJson) {
+			.Some(m) => m
+			.None => return .Err(err.GroveError.New(.InvalidInput, "chat.ask", "args must be a JSON object"))
+		}
+		let message = JsonGetString(obj, "message", "")
+		let topK = JsonGetInt(obj, "topK", 5)
+		let reply = try capturedDesk.AskChat(message, topK)
+		.Ok(ChatReplyToJson(reply))
+	})
+
+	app = try app.Command("dialogs.open_files", (argsJson: String) => {
+		let title = match ParseJsonObject(argsJson) {
+			.Some(m) => JsonGetString(m, "title", "Import Local Documents")
+			.None => "Import Local Documents"
+		}
+		let paths = try OpenFilesWithGate(capturedApp, title)
+		.Ok(StringListToJson(paths))
+	})
+
+	if spaDir.Len() > 0 {
+		app = try app.StaticSpa(spaDir)
+	}
+	.Ok(app)
+}
+
+/// Builds a `desktop.DesktopApp` with default capabilities and IPC commands (no static SPA mount).
+pub fun NewDesktopApp(desk: LocalAiDesk) -> desktop.DesktopApp ! err.GroveError {
+	NewDesktopAppWithSpa(desk, "")
+}
+
+/// Runs the desktop shell against `driver` (`MockWebViewDriver` in headless CI or
+/// `grove_webview.NativeDriverWith(BuildWebViewConfig())` at runtime).
+pub fun RunDesktop(desk: LocalAiDesk, driver: dyn desktop.WebViewDriver, spaDir: String) -> Unit ! err.GroveError {
+	let app = try NewDesktopAppWithSpa(desk, spaDir)
+	app.RunWith(driver)
+}

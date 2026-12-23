@@ -1,0 +1,323 @@
+//! MCP server initialization, built-in tool registration, Fail-Closed toggle gate,
+//! and Agent policy/budget chat orchestration for `LocalAiDesk`.
+//!
+//! Lock hierarchy invariant (P8): `DeskLock` is NEVER held while calling into
+//! `mcp.McpServer` or `agent.ToolRegistry`. Ordering is strictly
+//! `mcpServer.lock -> DeskLock`.
+
+import agent
+import grove.err
+import mcp
+import std.json
+import std.strings
+
+fun InitializeMcpServer(server: mcp.McpServer) -> Unit ! err.GroveError {
+	let initReq = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"local-ai-desk\",\"version\":\"" + VERSION + "\"}}}"
+	match server.HandleMessageChecked(initReq) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(err.GroveError.New(.Internal, "mcp.init", e.ToString()))
+	}
+	let readyNote = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+	match server.HandleMessageChecked(readyNote) {
+		.Ok(_) => .Ok(.())
+		.Err(e) => .Err(err.GroveError.New(.Internal, "mcp.init", e.ToString()))
+	}
+}
+
+fun ExtractMcpToolOutput(rawReply: String, toolName: String) -> String ! err.GroveError {
+	let parsed = match json.Parse(rawReply) {
+		.Ok(v) => v
+		.Err(e) => return .Err(err.GroveError.New(.Parse, "mcp.call", e.ToString()))
+	}
+	match parsed {
+		.Obj(m) => {
+			if let .Some(.Obj(errObj)) = m.Get("error") {
+				let msg = JsonGetString(errObj, "message", "MCP tool error")
+				return .Err(err.GroveError.New(.InvalidInput, "mcp." + toolName, msg))
+			}
+			if let .Some(.Obj(resObj)) = m.Get("result") {
+				let isErr = JsonGetBool(resObj, "isError", false)
+				let sb = StringBuilder.New()
+				if let .Some(.Arr(blocks)) = resObj.Get("content") {
+					var i: I64 = 0
+					for i < blocks.Len() {
+						match blocks[i] {
+							.Obj(bm) => {
+								let txt = JsonGetString(bm, "text", "")
+								if txt.Len() > 0 {
+									if sb.Len() > 0 {
+										sb.Append("\n")
+									}
+									sb.Append(txt)
+								}
+							}
+							_ => {}
+						}
+						i += 1
+					}
+				}
+				let text = sb.Build()
+				if isErr {
+					return .Err(err.GroveError.New(.InvalidInput, "mcp." + toolName, text))
+				}
+				return .Ok(text)
+			}
+			.Err(err.GroveError.New(.Internal, "mcp.call", "missing result field in MCP response"))
+		}
+		_ => .Err(err.GroveError.New(.Internal, "mcp.call", "MCP response is not an object"))
+	}
+}
+
+def LocalAiDesk {
+	/// Registers the 3 built-in MCP tools and mirrors `rag.search` into `agent.ToolRegistry`.
+	fun RegisterBuiltinTools(self) -> Unit ! err.GroveError {
+		let captured = self
+		let server = (*self.state).mcpServer
+		let registry = (*self.state).toolRegistry
+
+		let ragSchema = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"topK\":{\"type\":\"integer\"}},\"required\":[\"query\"],\"additionalProperties\":false}"
+		let kvSchema = "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"additionalProperties\":false}"
+		let dlgSchema = "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"additionalProperties\":false}"
+
+		match server.RegisterTool(mcp.NewTool("rag.search", "Search local HNSW vector store (read-only).", ragSchema), (args: json.JsonValue) => {
+			match args {
+				.Obj(m) => {
+					let query = JsonGetString(m, "query", "")
+					let topK = JsonGetInt(m, "topK", 5)
+					match captured.SearchDocs(query, topK) {
+						.Ok(hits) => .Ok(mcp.ToolResult.Text(ChunkHitListToJson(hits)))
+						.Err(e) => .Err(mcp.McpError.New(.InternalError, e.ToString()))
+					}
+				}
+				_ => .Err(mcp.McpError.New(.InvalidParams, "arguments must be an object"))
+			}
+		}) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(err.GroveError.New(.Internal, "mcp.register", e.ToString()))
+		}
+
+		match server.RegisterTool(mcp.NewTool("kv.read", "Read metadata entries from local KV store.", kvSchema), (args: json.JsonValue) => {
+			match args {
+				.Obj(m) => {
+					let key = JsonGetString(m, "key", "")
+					match captured.GetMeta(key) {
+						.Ok(.Some(v)) => .Ok(mcp.ToolResult.Text(v))
+						.Ok(.None) => .Ok(mcp.ToolResult.Text(""))
+						.Err(e) => .Err(mcp.McpError.New(.InternalError, e.ToString()))
+					}
+				}
+				_ => .Err(mcp.McpError.New(.InvalidParams, "arguments must be an object"))
+			}
+		}) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(err.GroveError.New(.Internal, "mcp.register", e.ToString()))
+		}
+
+		match server.RegisterTool(mcp.NewTool("fs.open_dialog", "Open native OS file chooser via dialogs.", dlgSchema), (args: json.JsonValue) => {
+			_ = args
+			.Err(mcp.McpError.New(.InvalidRequest, "fs.open_dialog must be invoked through the desktop shell capability gate"))
+		}) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(err.GroveError.New(.Internal, "mcp.register", e.ToString()))
+		}
+
+		match registry.Register(agent.ToolSpec{
+			name: "rag.search"
+			description: "Search local HNSW vector store (read-only)."
+			schemaJson: ragSchema
+			riskLevel: 0
+		}, (argsJson: String) => {
+			match captured.CallMcpTool("rag.search", argsJson) {
+				.Ok(out) => .Ok(out)
+				.Err(e) => .Err(agent.AgentError.New(.ToolDenied, e.ToString()))
+			}
+		}) {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(err.GroveError.New(.Internal, "agent.register", e.ToString()))
+		}
+	}
+
+	/// Lists all registered MCP tools and their current Fail-Closed enablement state.
+	pub fun ListMcpTools(self) -> List[McpToolInfo] {
+		self.lock.Lock()
+		let out: List[McpToolInfo] = []
+		var i: I64 = 0
+		for i < (*self.state).mcpOrder.Len() {
+			let name = (*self.state).mcpOrder[i]
+			out.Push(McpToolInfo{
+				name: name
+				description: (*self.state).mcpDescriptions.GetOr(name, "")
+				enabled: (*self.state).mcpEnabled.GetOr(name, false)
+				risk: (*self.state).mcpRisks.GetOr(name, "low")
+				calls: (*self.state).mcpCalls.GetOr(name, 0)
+			})
+			i += 1
+		}
+		self.lock.Unlock()
+		out
+	}
+
+	/// Enables or disables a registered MCP tool. Unknown names fail cleanly.
+	pub fun SetMcpToolEnabled(self, name: String, enabled: Bool) -> McpToolInfo ! err.GroveError {
+		self.lock.Lock()
+		if !(*self.state).mcpEnabled.Has(name) {
+			self.lock.Unlock()
+			return .Err(err.GroveError.New(.NotFound, "mcp.set_enabled", "unknown tool: " + name))
+		}
+		(*self.state).mcpEnabled.Set(name, enabled)
+		let info = McpToolInfo{
+			name: name
+			description: (*self.state).mcpDescriptions.GetOr(name, "")
+			enabled: enabled
+			risk: (*self.state).mcpRisks.GetOr(name, "low")
+			calls: (*self.state).mcpCalls.GetOr(name, 0)
+		}
+		self.lock.Unlock()
+		.Ok(info)
+	}
+
+	/// Checks whether an MCP tool is currently enabled.
+	pub fun IsMcpToolEnabled(self, name: String) -> Bool {
+		self.lock.Lock()
+		let ok = (*self.state).mcpEnabled.GetOr(name, false)
+		self.lock.Unlock()
+		ok
+	}
+
+	/// Invokes a registered MCP tool via `mcp.McpServer`, enforcing Fail-Closed enablement
+	/// and running `mcpServer.HandleMessageChecked` strictly outside `DeskLock` (P8).
+	pub fun CallMcpTool(self, name: String, argsJson: String) -> String ! err.GroveError {
+		self.lock.Lock()
+		if !(*self.state).mcpEnabled.Has(name) {
+			self.lock.Unlock()
+			return .Err(err.GroveError.New(.NotFound, "mcp.call", "unknown tool: " + name))
+		}
+		if !(*self.state).mcpEnabled.GetOr(name, false) {
+			self.lock.Unlock()
+			return .Err(err.GroveError.New(.InvalidInput, "mcp.call", "tool disabled (fail-closed): " + name))
+		}
+		let server = (*self.state).mcpServer
+		let guard = (*self.state).policyGuard
+		let riskLevel: I64 = if (*self.state).mcpRisks.GetOr(name, "low") == "high" {
+			2
+		} else if (*self.state).mcpRisks.GetOr(name, "low") == "medium" {
+			1
+		} else {
+			0
+		}
+		let callCount = (*self.state).mcpCalls.GetOr(name, 0) + 1
+		(*self.state).mcpCalls.Set(name, callCount)
+		self.lock.Unlock()
+
+		let effectiveArgs = if argsJson.Trim().Len() == 0 { "{}" } else { argsJson }
+		match guard.Check(name, effectiveArgs, riskLevel) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(err.GroveError.New(.InvalidInput, "agent.policy", e.ToString()))
+		}
+		let argsVal = match json.Parse(effectiveArgs) {
+			.Ok(v) => v
+			.Err(e) => return .Err(err.GroveError.New(.Parse, "mcp.call", e.ToString()))
+		}
+		let params: Map[String, json.JsonValue] = [:]
+		params.Set("name", json.JsonValue.Str(name))
+		params.Set("arguments", argsVal)
+		let req: Map[String, json.JsonValue] = [:]
+		req.Set("jsonrpc", json.JsonValue.Str("2.0"))
+		req.Set("id", json.JsonValue.Int(callCount))
+		req.Set("method", json.JsonValue.Str("tools/call"))
+		req.Set("params", json.JsonValue.Obj(params))
+		let rawReq = json.JsonValue.Obj(req).Stringify()
+
+		let rawReply = match server.HandleMessageChecked(rawReq) {
+			.Ok(.Some(s)) => s
+			.Ok(.None) => return .Err(err.GroveError.New(.Internal, "mcp.call", "empty response from MCP server"))
+			.Err(e) => return .Err(err.GroveError.New(.InvalidInput, "mcp.call", e.ToString()))
+		}
+		let output = try ExtractMcpToolOutput(rawReply, name)
+		match guard.CheckOutput(name, output, riskLevel) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(err.GroveError.New(.LimitExceeded, "agent.policy", e.ToString()))
+		}
+		.Ok(output)
+	}
+
+	/// Runs a local RAG chat turn enforcing `agent.PolicyGuard`, `agent.ToolRegistry`,
+	/// and `agent.AgentBudgets`. Uses the `rag.search` MCP tool when explicitly enabled.
+	pub fun AskChat(self, message: String, topK: I64) -> ChatReply ! err.GroveError {
+		let query = message.Trim()
+		if query.Len() == 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "chat.ask", "message must not be empty"))
+		}
+		let k = ClampTopK(topK)
+		self.lock.Lock()
+		let budgets = (*self.state).budgets
+		let guard = (*self.state).policyGuard
+		let registry = (*self.state).toolRegistry
+		let ragEnabled = (*self.state).mcpEnabled.GetOr("rag.search", false)
+		let chatSeq = (*self.state).nextChatId
+		(*self.state).nextChatId = chatSeq + 1
+		self.lock.Unlock()
+
+		match budgets.Validate() {
+			.Ok(_) => {}
+			.Err(e) => return .Err(err.GroveError.New(.InvalidConfig, "agent.budgets", e.ToString()))
+		}
+
+		var toolUsed = ""
+		var hits: List[ChunkHit] = []
+		if ragEnabled && budgets.maxToolCalls > 0 {
+			let argsObj: Map[String, json.JsonValue] = [:]
+			argsObj.Set("query", json.JsonValue.Str(query))
+			argsObj.Set("topK", json.JsonValue.Int(k))
+			let argsJson = json.JsonValue.Obj(argsObj).Stringify()
+			match guard.Check("rag.search", argsJson, 0) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(err.GroveError.New(.InvalidInput, "agent.policy", e.ToString()))
+			}
+			match registry.Call("rag.search", argsJson) {
+				.Ok(_) => {
+					toolUsed = "rag.search"
+				}
+				.Err(e) => return .Err(err.GroveError.New(.InvalidInput, "agent.tool", e.ToString()))
+			}
+			hits = try self.SearchDocs(query, k)
+		} else {
+			hits = try self.SearchDocs(query, k)
+		}
+
+		let sb = StringBuilder.New()
+		if hits.Len() == 0 {
+			sb.Append("No indexed documents matched \"")
+			sb.Append(query)
+			sb.Append("\". Ingest local documents to enable HNSW vector retrieval.")
+		} else if toolUsed.Len() > 0 {
+			sb.Append("Retrieved ")
+			sb.Append(hits.Len().ToString())
+			sb.Append(" chunk(s) via MCP tool `")
+			sb.Append(toolUsed)
+			sb.Append("` for \"")
+			sb.Append(query)
+			sb.Append("\". Top match: [")
+			sb.Append(hits[0].title)
+			sb.Append("] ")
+			sb.Append(ClipSnippet(hits[0].snippet, 160))
+		} else {
+			sb.Append("Retrieved ")
+			sb.Append(hits.Len().ToString())
+			sb.Append(" local chunk(s) for \"")
+			sb.Append(query)
+			sb.Append("\" (MCP tools remain fail-closed / disabled). Top match: [")
+			sb.Append(hits[0].title)
+			sb.Append("] ")
+			sb.Append(ClipSnippet(hits[0].snippet, 160))
+		}
+		.Ok(ChatReply{
+			id: "msg-" + chatSeq.ToString()
+			role: "assistant"
+			content: sb.Build()
+			citations: hits
+			toolUsed: toolUsed
+			timestamp: "local"
+		})
+	}
+}

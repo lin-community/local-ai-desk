@@ -1,0 +1,520 @@
+//! Thread-safe local AI RAG, optional KV persistence, fail-closed MCP server,
+//! and Agent policy/budget state (`LocalAiDesk`).
+//!
+//! Concurrency invariants (C4 / C7 / P8):
+//! - All mutable state lives inside heap-boxed `^DeskState` guarded by a sibling
+//!   `Channel[Bool](1)` lock (`DeskLock`).
+//! - External calls into `mcp.McpServer` and `agent.ToolRegistry` run outside `DeskLock`
+//!   (lock ordering is strictly `mcpServer.lock -> DeskLock`, never inverted).
+
+import agent
+import grove.err
+import kv
+import mcp
+import std.strings
+import vec_index
+
+/// Maximum number of documents indexed per desk session.
+pub const MAX_DOCS: I64 = 256
+
+/// Maximum number of chunks / vectors indexed inside HNSW.
+pub const MAX_VECTORS: I64 = 4096
+
+/// Summary of an ingested local document (matches `frontend/src/types.ts`).
+pub struct DocSummary {
+	pub id: I64
+	pub title: String
+	pub path: String
+	pub chars: I64
+	pub chunks: I64
+}
+
+/// One vector search hit returned by HNSW cosine retrieval.
+pub struct ChunkHit {
+	pub id: I64
+	pub docId: I64
+	pub title: String
+	pub snippet: String
+	pub score: F32
+}
+
+/// Metadata and toggle state for one registered MCP tool.
+pub struct McpToolInfo {
+	pub name: String
+	pub description: String
+	pub enabled: Bool
+	pub risk: String
+	pub calls: I64
+}
+
+/// Assistant reply returned by `AskChat`.
+pub struct ChatReply {
+	pub id: String
+	pub role: String
+	pub content: String
+	pub citations: List[ChunkHit]
+	pub toolUsed: String
+	pub timestamp: String
+}
+
+/// Runtime status snapshot exposed by `desk.status`.
+pub struct DeskStatusSnapshot {
+	pub version: String
+	pub bindAddr: String
+	pub backend: String
+	pub capabilities: List[String]
+	pub allowHttpsRemote: Bool
+	pub docCount: I64
+	pub vectorCount: I64
+	pub mcpEnabledCount: I64
+	pub mcpTotalCount: I64
+}
+
+struct ChunkRecord {
+	docId: I64
+	title: String
+	snippet: String
+}
+
+@When(BuildTarget.HAS_THREADS)
+struct DeskLock {
+	ch: Channel[Bool]
+}
+
+@When(BuildTarget.HAS_THREADS)
+def DeskLock {
+	fun New() -> DeskLock {
+		let ch: Channel[Bool] = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		DeskLock{ ch: ch }
+	}
+
+	fun Lock(self) {
+		let ch = self.ch
+		_ = <-ch
+	}
+
+	fun Unlock(self) {
+		let ch = self.ch
+		_ = ch.TrySend(true)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+struct DeskLock {
+	dummy: Bool
+}
+
+@When(!BuildTarget.HAS_THREADS)
+def DeskLock {
+	fun New() -> DeskLock {
+		DeskLock{ dummy: false }
+	}
+
+	fun Lock(self) {
+	}
+
+	fun Unlock(self) {
+	}
+}
+
+struct DeskState {
+	index: vec_index.HnswIndex
+	kvStore: ?kv.Kv
+	metaMem: Map[String, String]
+	docs: List[DocSummary]
+	chunks: Map[I64, ChunkRecord]
+	nextDocId: I64
+	nextChunkId: I64
+	nextChatId: I64
+	mcpServer: mcp.McpServer
+	mcpOrder: List[String]
+	mcpDescriptions: Map[String, String]
+	mcpRisks: Map[String, String]
+	mcpEnabled: Map[String, Bool]
+	mcpCalls: Map[String, I64]
+	policyGuard: agent.PolicyGuard
+	toolRegistry: agent.ToolRegistry
+	budgets: agent.AgentBudgets
+	bindAddr: String
+	backendName: String
+}
+
+/// Thread-safe handle to the Local AI Desk RAG + MCP + Agent backend.
+pub struct LocalAiDesk {
+	state: ^DeskState
+	lock: DeskLock
+}
+
+fun ClampTopK(topK: I64) -> I64 {
+	if topK < 1 {
+		5
+	} else if topK > 20 {
+		20
+	} else {
+		topK
+	}
+}
+
+fun BuildNewDesk(kvStore: ?kv.Kv) -> LocalAiDesk ! err.GroveError {
+	let index = match vec_index.HnswIndex.New(vec_index.HnswOptions{
+		dim: EMBED_DIM
+		metric: .Cosine
+		m: 12
+		efConstruction: 64
+		efSearch: 32
+		seed: 42
+		limits: vec_index.VecLimits{ maxDim: EMBED_DIM; maxVectors: MAX_VECTORS }
+	}) {
+		.Ok(idx) => idx
+		.Err(e) => return .Err(err.GroveError.New(.Internal, "rag.index", e.ToString()))
+	}
+
+	let server = match mcp.McpServer.NewWith(mcp.ServerOptions{
+		name: "local-ai-desk"
+		version: VERSION
+		instructions: "Local RAG + KV + Dialogs MCP tools (all disabled by default)."
+		limits: mcp.McpLimits.Default()
+		exposeInternalErrors: false
+	}) {
+		.Ok(s) => s
+		.Err(e) => return .Err(err.GroveError.New(.Internal, "mcp.new", e.ToString()))
+	}
+
+	var guard = agent.PolicyGuard.New()
+	match guard.AddDenyRule("block_high_risk", "riskLevel >= 2") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(err.GroveError.New(.Internal, "agent.policy", e.ToString()))
+	}
+	match guard.AddPostDenyRule("cap_output_len", "outputLen > 8192") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(err.GroveError.New(.Internal, "agent.policy", e.ToString()))
+	}
+
+	let registry = match agent.ToolRegistry.NewWithLimits(agent.ToolLimits{ maxTools: 16; maxArgsBytes: 4096; maxOutputBytes: 4096 }) {
+		.Ok(r) => r
+		.Err(e) => return .Err(err.GroveError.New(.Internal, "agent.registry", e.ToString()))
+	}
+
+	let budgets = agent.AgentBudgets{
+		maxSteps: 4
+		maxToolCalls: 4
+		maxTotalTokens: 4096
+		toolTimeoutMs: 5000
+	}
+	match budgets.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(err.GroveError.New(.InvalidConfig, "agent.budgets", e.ToString()))
+	}
+
+	let metaMem: Map[String, String] = [:]
+	let docs: List[DocSummary] = []
+	var nextDocId: I64 = 1
+
+	// Rehydrate persisted document summaries when backed by a KV file.
+	if let .Some(store) = kvStore {
+		match store.Keys() {
+			.Ok(keys) => {
+				var ki: I64 = 0
+				for ki < keys.Len() {
+					let k = keys[ki]
+					match store.Get(k) {
+						.Ok(.Some(rawBytes)) => {
+							let val = String.FromBytes(rawBytes.AsSlice())
+							metaMem.Set(k, val)
+							if k.StartsWith("doc:") {
+								match ParseDocSummaryJson(val) {
+									.Some(doc) => {
+										docs.Push(doc)
+										if doc.id >= nextDocId {
+											nextDocId = doc.id + 1
+										}
+									}
+									.None => {}
+								}
+							}
+						}
+						_ => {}
+					}
+					ki += 1
+				}
+			}
+			.Err(e) => return .Err(err.GroveError.New(.Io, "kv.keys", e.ToString()))
+		}
+	}
+
+	let mcpOrder: List[String] = ["rag.search", "kv.read", "fs.open_dialog"]
+	let mcpDescriptions: Map[String, String] = [:]
+	mcpDescriptions.Set("rag.search", "Search local HNSW vector store (read-only).")
+	mcpDescriptions.Set("kv.read", "Read metadata entries from local KV store.")
+	mcpDescriptions.Set("fs.open_dialog", "Open native OS file chooser via dialogs.")
+	let mcpRisks: Map[String, String] = [:]
+	mcpRisks.Set("rag.search", "low")
+	mcpRisks.Set("kv.read", "low")
+	mcpRisks.Set("fs.open_dialog", "medium")
+	// Fail-Closed: every MCP tool defaults to disabled.
+	let mcpEnabled: Map[String, Bool] = [:]
+	mcpEnabled.Set("rag.search", false)
+	mcpEnabled.Set("kv.read", false)
+	mcpEnabled.Set("fs.open_dialog", false)
+	let mcpCalls: Map[String, I64] = [:]
+	mcpCalls.Set("rag.search", 0)
+	mcpCalls.Set("kv.read", 0)
+	mcpCalls.Set("fs.open_dialog", 0)
+
+	let desk = LocalAiDesk{
+		state: box DeskState{
+			index: index
+			kvStore: kvStore
+			metaMem: metaMem
+			docs: docs
+			chunks: [:]
+			nextDocId: nextDocId
+			nextChunkId: 1
+			nextChatId: 1
+			mcpServer: server
+			mcpOrder: mcpOrder
+			mcpDescriptions: mcpDescriptions
+			mcpRisks: mcpRisks
+			mcpEnabled: mcpEnabled
+			mcpCalls: mcpCalls
+			policyGuard: guard
+			toolRegistry: registry
+			budgets: budgets
+			bindAddr: "127.0.0.1:0"
+			backendName: "mock-webview"
+		}
+		lock: DeskLock.New()
+	}
+
+	try desk.RegisterBuiltinTools()
+	try InitializeMcpServer(server)
+	.Ok(desk)
+}
+
+def LocalAiDesk {
+	/// Creates an in-memory headless `LocalAiDesk` instance with all MCP tools disabled.
+	pub fun NewInMemory() -> LocalAiDesk ! err.GroveError {
+		BuildNewDesk(.None)
+	}
+
+	/// Opens a `LocalAiDesk` backed by a persistent single-file `kv.Kv` store at `dbPath`.
+	pub fun Open(dbPath: String) -> LocalAiDesk ! err.GroveError {
+		if dbPath.Trim().Len() == 0 {
+			return .Err(err.GroveError.New(.InvalidConfig, "kv.open", "dbPath must not be empty"))
+		}
+		let store = match kv.Open(dbPath) {
+			.Ok(s) => s
+			.Err(e) => return .Err(err.GroveError.New(.Io, "kv.open", e.ToString()))
+		}
+		BuildNewDesk(.Some(store))
+	}
+
+	/// Idempotently closes the underlying KV store if opened with `Open`.
+	pub fun Close(self) {
+		self.lock.Lock()
+		let maybeStore = (*self.state).kvStore
+		(*self.state).kvStore = .None
+		self.lock.Unlock()
+		if let .Some(store) = maybeStore {
+			store.Close()
+		}
+	}
+
+	/// Updates runtime bind address and backend metadata reported by `desk.status`.
+	pub fun SetRuntimeInfo(self, bindAddr: String, backendName: String) {
+		self.lock.Lock()
+		(*self.state).bindAddr = bindAddr
+		(*self.state).backendName = backendName
+		self.lock.Unlock()
+	}
+
+	/// Ingests a document, chunks and embeds it into HNSW, and persists metadata if KV is open.
+	pub fun IngestDocument(self, title: String, docPath: String, content: String) -> DocSummary ! err.GroveError {
+		let cleanTitle = title.Trim()
+		let finalTitle = if cleanTitle.Len() == 0 { "untitled.md" } else { cleanTitle }
+		let finalPath = if docPath.Trim().Len() == 0 { "local/" + finalTitle } else { docPath.Trim() }
+		if content.Bytes().Len() > MAX_DOC_BYTES {
+			return .Err(err.GroveError.New(.LimitExceeded, "rag.ingest", "document exceeds MAX_DOC_BYTES"))
+		}
+		let pieces = SplitChunks(content, DEFAULT_CHUNK_BYTES, DEFAULT_CHUNK_OVERLAP)
+		if pieces.Len() == 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "rag.ingest", "document content must not be empty"))
+		}
+
+		// Compute embeddings outside the lock (pure CPU).
+		let vecs: List[List[F32]] = []
+		var pi: I64 = 0
+		for pi < pieces.Len() {
+			vecs.Push(EmbedText(finalTitle + "\n" + pieces[pi]))
+			pi += 1
+		}
+
+		self.lock.Lock()
+		if (*self.state).docs.Len() >= MAX_DOCS {
+			self.lock.Unlock()
+			return .Err(err.GroveError.New(.LimitExceeded, "rag.ingest", "document count exceeds MAX_DOCS"))
+		}
+		let docId = (*self.state).nextDocId
+		(*self.state).nextDocId = docId + 1
+
+		var inserted: I64 = 0
+		pi = 0
+		for pi < pieces.Len() {
+			let cid = (*self.state).nextChunkId
+			(*self.state).nextChunkId = cid + 1
+			let meta: Map[String, String] = [:]
+			meta.Set("docId", docId.ToString())
+			meta.Set("title", finalTitle)
+			let vecSlice = vecs[pi].AsSlice()
+			match (*self.state).index.Insert(cid, vecSlice, meta) {
+				.Ok(_) => {
+					(*self.state).chunks.Set(cid, ChunkRecord{
+						docId: docId
+						title: finalTitle
+						snippet: ClipSnippet(pieces[pi], 280)
+					})
+					inserted += 1
+				}
+				.Err(e) => {
+					self.lock.Unlock()
+					return .Err(err.GroveError.New(.LimitExceeded, "rag.ingest", e.ToString()))
+				}
+			}
+			pi += 1
+		}
+
+		let summary = DocSummary{
+			id: docId
+			title: finalTitle
+			path: finalPath
+			chars: content.Len()
+			chunks: inserted
+		}
+		(*self.state).docs.Push(summary)
+		let metaKey = "doc:" + docId.ToString()
+		let metaVal = DocSummaryToJson(summary).Stringify()
+		(*self.state).metaMem.Set(metaKey, metaVal)
+		(*self.state).metaMem.Set("doc_count", (*self.state).docs.Len().ToString())
+		let kvOpt = (*self.state).kvStore
+		self.lock.Unlock()
+
+		// Persist to KV outside DeskLock (kv.Kv carries its own Channel[Bool] mutex).
+		if let .Some(store) = kvOpt {
+			match store.PutString(metaKey, metaVal) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(err.GroveError.New(.Io, "kv.put", e.ToString()))
+			}
+			match store.PutString("doc_count", summary.id.ToString()) {
+				.Ok(_) => {}
+				.Err(e) => return .Err(err.GroveError.New(.Io, "kv.put", e.ToString()))
+			}
+			match store.Sync() {
+				.Ok(_) => {}
+				.Err(e) => return .Err(err.GroveError.New(.Io, "kv.sync", e.ToString()))
+			}
+		}
+		.Ok(summary)
+	}
+
+	/// Returns a snapshot list of ingested documents (most recent first).
+	pub fun ListDocuments(self) -> List[DocSummary] {
+		self.lock.Lock()
+		let out: List[DocSummary] = []
+		var i = (*self.state).docs.Len() - 1
+		for i >= 0 {
+			out.Push((*self.state).docs[i])
+			i -= 1
+		}
+		self.lock.Unlock()
+		out
+	}
+
+	/// Reads a metadata value from in-memory cache or persistent KV store.
+	pub fun GetMeta(self, key: String) -> ?String ! err.GroveError {
+		if key.Len() == 0 {
+			return .Err(err.GroveError.New(.InvalidInput, "kv.read", "key must not be empty"))
+		}
+		self.lock.Lock()
+		let cached = (*self.state).metaMem.Get(key)
+		let kvOpt = (*self.state).kvStore
+		self.lock.Unlock()
+		if let .Some(v) = cached {
+			return .Ok(.Some(v))
+		}
+		if let .Some(store) = kvOpt {
+			match store.Get(key) {
+				.Ok(.Some(raw)) => return .Ok(.Some(String.FromBytes(raw.AsSlice())))
+				.Ok(.None) => return .Ok(.None)
+				.Err(e) => return .Err(err.GroveError.New(.Io, "kv.read", e.ToString()))
+			}
+		}
+		.Ok(.None)
+	}
+
+	/// Performs HNSW cosine-distance search against indexed document chunks.
+	pub fun SearchDocs(self, query: String, topK: I64) -> List[ChunkHit] ! err.GroveError {
+		let k = ClampTopK(topK)
+		let qVec = EmbedText(query)
+		let qSlice = qVec.AsSlice()
+		self.lock.Lock()
+		let rawHits = match (*self.state).index.Search(qSlice, k) {
+			.Ok(h) => h
+			.Err(e) => {
+				self.lock.Unlock()
+				return .Err(err.GroveError.New(.Internal, "rag.search", e.ToString()))
+			}
+		}
+		let out: List[ChunkHit] = []
+		var i: I64 = 0
+		for i < rawHits.Len() {
+			let rh = rawHits[i]
+			match (*self.state).chunks.Get(rh.id) {
+				.Some(rec) => {
+					out.Push(ChunkHit{
+						id: rh.id
+						docId: rec.docId
+						title: rec.title
+						snippet: rec.snippet
+						score: rh.score
+					})
+				}
+				.None => {}
+			}
+			i += 1
+		}
+		self.lock.Unlock()
+		.Ok(out)
+	}
+
+	/// Builds a status snapshot matching `frontend/src/types.ts` `DeskStatus`.
+	pub fun StatusSnapshot(self, capabilities: List[String], allowHttpsRemote: Bool) -> DeskStatusSnapshot {
+		self.lock.Lock()
+		let docCount = (*self.state).docs.Len()
+		let vectorCount = (*self.state).index.Len()
+		let total = (*self.state).mcpOrder.Len()
+		var enabledCount: I64 = 0
+		var i: I64 = 0
+		for i < total {
+			let name = (*self.state).mcpOrder[i]
+			if (*self.state).mcpEnabled.GetOr(name, false) {
+				enabledCount += 1
+			}
+			i += 1
+		}
+		let addr = (*self.state).bindAddr
+		let backend = (*self.state).backendName
+		self.lock.Unlock()
+		DeskStatusSnapshot{
+			version: VERSION
+			bindAddr: addr
+			backend: backend
+			capabilities: capabilities
+			allowHttpsRemote: allowHttpsRemote
+			docCount: docCount
+			vectorCount: vectorCount
+			mcpEnabledCount: enabledCount
+			mcpTotalCount: total
+		}
+	}
+}

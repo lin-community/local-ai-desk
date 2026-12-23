@@ -1,0 +1,504 @@
+@file:When(BuildTarget.IS_TEST)
+
+import grove.desktop
+import grove.err
+import grove_webview
+import std.fs
+import std.json
+import std.path
+import std.strings
+import std.testing
+import std.time
+
+fun MustNewDesk(t: ^testing.Test) -> ?LocalAiDesk {
+	match LocalAiDesk.NewInMemory() {
+		.Ok(d) => .Some(d)
+		.Err(e) => {
+			t.Fail("LocalAiDesk.NewInMemory failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+fun MustNewApp(t: ^testing.Test, desk: LocalAiDesk) -> ?desktop.DesktopApp {
+	match NewDesktopApp(desk) {
+		.Ok(a) => .Some(a)
+		.Err(e) => {
+			t.Fail("NewDesktopApp failed: " + e.ToString())
+			.None
+		}
+	}
+}
+
+@Test
+@When(BuildTarget.HAS_THREADS)
+fun TestConcurrentDeskAndInvokeRace(t: ^testing.Test) {
+	let desk = match MustNewDesk(t) {
+		.Some(d) => d
+		.None => return
+	}
+	let app = match MustNewApp(t, desk) {
+		.Some(a) => a
+		.None => return
+	}
+	match desk.IngestDocument("seed.md", "docs/seed.md", "Grove desktop loopback security with launch token verification.") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("seed ingest failed: " + e.ToString())
+			return
+		}
+	}
+	let tok = app.LaunchToken()
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		let tk = spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < 20 {
+				if wid == 0 {
+					let res = desk.IngestDocument("doc-" + i.ToString() + ".md", "docs/w0.md", "Vector search embedding test chunk " + i.ToString() + " for HNSW retrieval.")
+					match res {
+						.Ok(_) => {}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				} else if wid == 1 {
+					match desk.SearchDocs("vector HNSW retrieval", 3) {
+						.Ok(hits) => {
+							if hits.Len() == 0 {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				} else if wid == 2 {
+					let enabled = i % 2 == 0
+					match desk.SetMcpToolEnabled("rag.search", enabled) {
+						.Ok(info) => {
+							if info.enabled != enabled {
+								ok = false
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				} else {
+					let resp = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: i.ToString(); command: "desk.status"; argsJson: "{}" })
+					if !resp.ok {
+						ok = false
+					}
+				}
+				i += 1
+			}
+			ok
+		}
+		tasks.Push(tk)
+		w += 1
+	}
+	w = 0
+	for w < 4 {
+		t.Assert(tasks[w].Join())
+		w += 1
+	}
+	t.Assert(desk.ListDocuments().Len() >= 21)
+}
+
+@Test
+fun TestEmbedChunkAndHnswRanking(t: ^testing.Test) {
+	let v = EmbedText("grove desktop security launch token")
+	t.Equal(v.Len(), EMBED_DIM)
+	var sumSq: F64 = 0.0
+	var i: I64 = 0
+	for i < v.Len() {
+		let f = v[i] as F64
+		sumSq += f * f
+		i += 1
+	}
+	t.Assert(sumSq > 0.99 && sumSq < 1.01)
+
+	let zeroVec = EmbedText("   \t\n  ")
+	t.Equal(zeroVec.Len(), EMBED_DIM)
+	t.Equal(zeroVec[0], 0.0 as F32)
+
+	// Chunker bounds and UTF-8 safety (multi-byte CJK + ASCII).
+	let longText = "本地桌面向量检索与安全能力门禁。".Repeat(60)
+	let chunks = SplitChunks(longText, 120, 24)
+	t.Assert(chunks.Len() >= 2)
+	t.Assert(chunks.Len() <= MAX_CHUNKS_PER_DOC)
+	t.Equal(SplitChunks("   ", 120, 24).Len(), 0)
+
+	let desk = match MustNewDesk(t) {
+		.Some(d) => d
+		.None => return
+	}
+	match desk.IngestDocument("cooking.md", "docs/cooking.md", "Sourdough bread fermentation flour yeast oven baking crust temperature recipe.") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ingest cooking failed: " + e.ToString())
+			return
+		}
+	}
+	match desk.IngestDocument("security.md", "docs/security.md", "Loopback launch token constant time comparison origin host DNS rebinding firewall.") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ingest security failed: " + e.ToString())
+			return
+		}
+	}
+	match desk.IngestDocument("vector.md", "docs/vector.md", "HNSW graph cosine distance embedding quantization nearest neighbor retrieval.") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ingest vector failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(desk.ListDocuments().Len(), 3)
+
+	let secHits = match desk.SearchDocs("launch token DNS rebinding origin", 3) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("search security failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(secHits.Len() >= 1)
+	t.Equal(secHits[0].title, "security.md")
+
+	let bakeHits = match desk.SearchDocs("sourdough yeast oven baking", 3) {
+		.Ok(h) => h
+		.Err(e) => {
+			t.Fail("search baking failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(bakeHits.Len() >= 1)
+	t.Equal(bakeHits[0].title, "cooking.md")
+
+	// Empty document content must be rejected cleanly.
+	match desk.IngestDocument("empty.md", "docs/empty.md", "   \n ") {
+		.Ok(_) => t.Fail("empty document must fail")
+		.Err(e) => t.Equal(e.KindName(), "InvalidInput")
+	}
+}
+
+@Test
+@When(BuildTarget.HAS_FS)
+fun TestKvPersistenceRoundTrip(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-076 (t.TempDir may reuse directory across runs).
+	let dbPath = path.Path.New(tmpDir).Join("local_ai_desk_persist-" + time.NowNanos().ToString() + ".kv").ToString()
+	if fs.Exists(dbPath) {
+		_ = fs.Remove(dbPath)
+	}
+	defer {
+		if fs.Exists(dbPath) {
+			_ = fs.Remove(dbPath)
+		}
+	}
+
+	let desk1 = match LocalAiDesk.Open(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("LocalAiDesk.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let doc = match desk1.IngestDocument("notes.md", "docs/notes.md", "Persistent KV store metadata survives desktop restart.") {
+		.Ok(d) => d
+		.Err(e) => {
+			desk1.Close()
+			t.Fail("ingest failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(doc.id, 1)
+	desk1.Close()
+
+	let desk2 = match LocalAiDesk.Open(dbPath) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("reopen LocalAiDesk.Open failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		desk2.Close()
+	}
+	let docs = desk2.ListDocuments()
+	t.Equal(docs.Len(), 1)
+	t.Equal(docs[0].title, "notes.md")
+	match desk2.GetMeta("doc:1") {
+		.Ok(.Some(v)) => t.Assert(v.Contains("notes.md"))
+		.Ok(.None) => t.Fail("expected persisted key doc:1")
+		.Err(e) => t.Fail("GetMeta failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestMcpFailClosedGateAndAgentChat(t: ^testing.Test) {
+	let desk = match MustNewDesk(t) {
+		.Some(d) => d
+		.None => return
+	}
+	match desk.IngestDocument("mcp.md", "docs/mcp.md", "Model Context Protocol tools stay disabled until explicitly enabled.") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ingest failed: " + e.ToString())
+			return
+		}
+	}
+
+	let tools = desk.ListMcpTools()
+	t.Equal(tools.Len(), 3)
+	var i: I64 = 0
+	for i < tools.Len() {
+		t.Assert(!tools[i].enabled)
+		i += 1
+	}
+
+	// Fail-Closed: all 3 tools must reject while disabled.
+	match desk.CallMcpTool("rag.search", "{\"query\":\"mcp\"}") {
+		.Ok(_) => t.Fail("disabled rag.search must fail")
+		.Err(e) => t.Assert(e.ToString().Contains("disabled"))
+	}
+	match desk.CallMcpTool("kv.read", "{\"key\":\"doc:1\"}") {
+		.Ok(_) => t.Fail("disabled kv.read must fail")
+		.Err(e) => t.Assert(e.ToString().Contains("disabled"))
+	}
+	match desk.CallMcpTool("fs.open_dialog", "{}") {
+		.Ok(_) => t.Fail("disabled fs.open_dialog must fail")
+		.Err(e) => t.Assert(e.ToString().Contains("disabled"))
+	}
+
+	// Unknown tool rejected cleanly.
+	match desk.SetMcpToolEnabled("nope.tool", true) {
+		.Ok(_) => t.Fail("unknown tool must fail")
+		.Err(e) => t.Equal(e.KindName(), "NotFound")
+	}
+
+	// Chat while MCP disabled still answers locally without invoking disabled tool.
+	match desk.AskChat("Protocol tools disabled", 3) {
+		.Ok(reply) => {
+			t.Equal(reply.toolUsed, "")
+			t.Assert(reply.content.Contains("fail-closed"))
+			t.Assert(reply.citations.Len() >= 1)
+		}
+		.Err(e) => t.Fail("AskChat disabled failed: " + e.ToString())
+	}
+
+	// Enabling allows rag.search and kv.read.
+	match desk.SetMcpToolEnabled("rag.search", true) {
+		.Ok(info) => t.Assert(info.enabled)
+		.Err(e) => {
+			t.Fail("enable rag.search failed: " + e.ToString())
+			return
+		}
+	}
+	match desk.CallMcpTool("rag.search", "{\"query\":\"Protocol\",\"topK\":2}") {
+		.Ok(out) => t.Assert(out.Contains("mcp.md"))
+		.Err(e) => t.Fail("enabled rag.search failed: " + e.ToString())
+	}
+	match desk.AskChat("Protocol tools", 2) {
+		.Ok(reply) => {
+			t.Equal(reply.toolUsed, "rag.search")
+			t.Assert(reply.content.Contains("rag.search"))
+		}
+		.Err(e) => t.Fail("AskChat enabled failed: " + e.ToString())
+	}
+
+	match desk.SetMcpToolEnabled("kv.read", true) {
+		.Ok(info) => t.Assert(info.enabled)
+		.Err(e) => {
+			t.Fail("enable kv.read failed: " + e.ToString())
+			return
+		}
+	}
+	match desk.CallMcpTool("kv.read", "{\"key\":\"doc:1\"}") {
+		.Ok(out) => t.Assert(out.Contains("mcp.md"))
+		.Err(e) => t.Fail("enabled kv.read failed: " + e.ToString())
+	}
+
+	// Disabling again blocks immediately.
+	match desk.SetMcpToolEnabled("rag.search", false) {
+		.Ok(info) => t.Assert(!info.enabled)
+		.Err(e) => {
+			t.Fail("disable rag.search failed: " + e.ToString())
+			return
+		}
+	}
+	match desk.CallMcpTool("rag.search", "{\"query\":\"Protocol\"}") {
+		.Ok(_) => t.Fail("re-disabled rag.search must fail")
+		.Err(e) => t.Assert(e.ToString().Contains("disabled"))
+	}
+}
+
+@Test
+fun TestDesktopCapabilitiesAndInvokeSecurity(t: ^testing.Test) {
+	let desk = match MustNewDesk(t) {
+		.Some(d) => d
+		.None => return
+	}
+	let app = match MustNewApp(t, desk) {
+		.Some(a) => a
+		.None => return
+	}
+
+	// Least-privilege capability whitelist.
+	t.Assert(app.HasCapability(.Dialogs))
+	t.Assert(app.HasCapability(.FsRead))
+	t.Assert(!app.HasCapability(.FsWrite))
+	t.Assert(!app.HasCapability(.NetHttp))
+	t.Assert(!app.HasCapability(.Clipboard))
+
+	let tok = app.LaunchToken()
+
+	// Wrong / missing launch token rejected.
+	let rMissing = app.DispatchInvoke("", "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "1"; command: "desk.status"; argsJson: "{}" })
+	t.Assert(!rMissing.ok)
+	t.Equal(rMissing.error, "forbidden: invalid launch token")
+
+	let rWrong = app.DispatchInvoke("wrong-token", "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "2"; command: "desk.status"; argsJson: "{}" })
+	t.Assert(!rWrong.ok)
+	t.Equal(rWrong.error, "forbidden: invalid launch token")
+
+	// Non-loopback Host rejected.
+	let rHost = app.DispatchInvoke(tok, "evil.com", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "3"; command: "desk.status"; argsJson: "{}" })
+	t.Assert(!rHost.ok)
+	t.Equal(rHost.error, "forbidden: non-loopback host")
+
+	// Cross-origin Origin rejected.
+	let rOrigin = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://evil.com", desktop.InvokeRequest{ id: "4"; command: "desk.status"; argsJson: "{}" })
+	t.Assert(!rOrigin.ok)
+	t.Equal(rOrigin.error, "forbidden: disallowed origin")
+
+	// Valid IPC end-to-end across commands matching frontend/src/bridge.ts.
+	let rStatus = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "5"; command: "desk.status"; argsJson: "{}" })
+	t.Assert(rStatus.ok)
+	t.Assert(rStatus.dataJson.Contains("\"allowHttpsRemote\":false"))
+	t.Assert(rStatus.dataJson.Contains("\"dialogs\""))
+	t.Assert(rStatus.dataJson.Contains("\"fs:read\""))
+
+	let rIngest = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+		id: "6"
+		command: "rag.ingest"
+		argsJson: "{\"title\":\"arch.md\",\"path\":\"docs/arch.md\",\"content\":\"Local AI desk combines grove desktop and vec-index HNSW.\"}"
+	})
+	t.Assert(rIngest.ok)
+	t.Assert(rIngest.dataJson.Contains("\"arch.md\""))
+
+	let rList = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "7"; command: "rag.list"; argsJson: "{}" })
+	t.Assert(rList.ok)
+	t.Assert(rList.dataJson.Contains("\"arch.md\""))
+
+	let rSearch = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+		id: "8"
+		command: "rag.search"
+		argsJson: "{\"query\":\"HNSW\",\"topK\":3}"
+	})
+	t.Assert(rSearch.ok)
+	t.Assert(rSearch.dataJson.Contains("\"arch.md\""))
+
+	let rMcpList = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "9"; command: "mcp.list"; argsJson: "{}" })
+	t.Assert(rMcpList.ok)
+	t.Assert(rMcpList.dataJson.Contains("\"rag.search\""))
+
+	let rMcpSet = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+		id: "10"
+		command: "mcp.set_enabled"
+		argsJson: "{\"name\":\"rag.search\",\"enabled\":true}"
+	})
+	t.Assert(rMcpSet.ok)
+	t.Assert(rMcpSet.dataJson.Contains("\"enabled\":true"))
+
+	let rChat = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+		id: "11"
+		command: "chat.ask"
+		argsJson: "{\"message\":\"What does local AI desk combine?\",\"topK\":2}"
+	})
+	t.Assert(rChat.ok)
+	t.Assert(rChat.dataJson.Contains("\"toolUsed\":\"rag.search\""))
+	t.Assert(rChat.dataJson.Contains("\"citations\""))
+	_ = json.JsonValue.Null
+}
+
+@Test
+fun TestWebViewConfigSecurityAndDialogsGate(t: ^testing.Test) {
+	let cfg = BuildWebViewConfig()
+	t.Assert(!cfg.allowHttpsRemote)
+
+	match grove_webview.ValidateLaunchUrl("file:///etc/passwd", cfg.allowHttpsRemote) {
+		.Ok(_) => t.Fail("file:// URL must be rejected")
+		.Err(_) => {}
+	}
+	match grove_webview.ValidateLaunchUrl("https://evil.com/", cfg.allowHttpsRemote) {
+		.Ok(_) => t.Fail("https://evil.com must be rejected when allowHttpsRemote is false")
+		.Err(_) => {}
+	}
+	match grove_webview.ValidateLaunchUrl("http://127.0.0.1:41234/", cfg.allowHttpsRemote) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("loopback URL must be accepted: " + e.ToString())
+	}
+
+	let rt = ProbeWebViewRuntime()
+	t.Assert(rt.backend.Len() > 0)
+
+	// Gate test: denied app (without Capability.Dialogs) must reject immediately.
+	let bareApp = match desktop.DesktopApp.New(desktop.WindowOptions{ title: "Bare" }) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("bare app creation failed: " + e.ToString())
+			return
+		}
+	}
+	match OpenFilesWithGate(bareApp, "Denied") {
+		.Ok(_) => t.Fail("OpenFilesWithGate must deny when Capability.Dialogs is false")
+		.Err(e) => t.Assert(e.ToString().Contains("Capability.Dialogs"))
+	}
+
+	// Headless fallback check via IPC command on granted app.
+	let desk = match MustNewDesk(t) {
+		.Some(d) => d
+		.None => return
+	}
+	let app = match MustNewApp(t, desk) {
+		.Some(a) => a
+		.None => return
+	}
+	let tok = app.LaunchToken()
+	let rDlg = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+		id: "dlg-1"
+		command: "dialogs.open_files"
+		argsJson: "{\"title\":\"Import\"}"
+	})
+	// On headless CI without libtinyfiledialogs, returns a structured error without panicking.
+	t.Assert(!rDlg.ok)
+	t.Assert(rDlg.error.Contains("dialogs.open_files"))
+	_ = err.GroveError.New(.Unsupported, "", "")
+}
+
+@Test
+@When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+fun TestHeadlessRunDesktopWithMockDriver(t: ^testing.Test) {
+	let desk = match MustNewDesk(t) {
+		.Some(d) => d
+		.None => return
+	}
+	let drv = desktop.MockWebViewDriver.New()
+	match RunDesktop(desk, drv, "") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("RunDesktop failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(drv.OpenedUrl().StartsWith("http://127.0.0.1:"))
+	t.Equal(drv.EvalCount(), 1)
+	t.Assert(drv.LastScript().Contains("window.__lin"))
+	t.Assert(drv.IsClosed())
+}

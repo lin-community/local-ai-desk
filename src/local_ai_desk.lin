@@ -1,0 +1,7 @@
+//! Cross-platform local AI RAG + MCP desktop showcase built on `grove.desktop`,
+//! `grove-webview`, `dialogs`, `agent`, `vec-index`, `mcp`, and `kv`.
+//!
+//! This package is a showcase application (not registered in `linlang-dev/packages`).
+
+/// Semantic version of `local-ai-desk`, kept in sync with `lin.toml`.
+pub const VERSION: String = "0.1.0"

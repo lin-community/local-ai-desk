@@ -1,0 +1,17 @@
+[package]
+name = "local-ai-desk"
+version = "0.1.0"
+lin = ">=0.20.0"
+entry = "src"
+description = "Cross-platform local AI RAG + MCP desktop showcase built on grove.desktop, grove-webview, dialogs, agent, vec-index, mcp, and kv."
+description_zh = "基于 grove.desktop、grove-webview、dialogs、agent、vec-index、mcp 与 kv 构建的跨平台本地 AI RAG + MCP 桌面样板应用。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/grove" = ">=0.3.3"
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.1.0" }
+"lin-community/dialogs" = ">=0.1.1"
+"lin-community/agent" = ">=0.1.0"
+vec_index = { pkg = "lin-community/vec-index", version = ">=0.1.0" }
+"lin-community/mcp" = ">=0.1.0"
+"lin-community/kv" = ">=0.1.0"

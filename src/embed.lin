@@ -1,0 +1,205 @@
+//! Deterministic local character n-gram embedding and bounded UTF-8 text chunking.
+//!
+//! Produces L2-normalized `F32` vectors of fixed dimension `EMBED_DIM` for indexing
+//! inside `vec_index.HnswIndex` without any network calls or external model weights.
+
+import core.math
+import std.strings
+
+/// Embedding vector dimension used by the local HNSW index.
+pub const EMBED_DIM: I64 = 64
+
+/// Hard upper bound on ingested document bytes (256 KiB).
+pub const MAX_DOC_BYTES: I64 = 262144
+
+/// Hard upper bound on chunks generated per document.
+pub const MAX_CHUNKS_PER_DOC: I64 = 64
+
+/// Default target chunk size in bytes.
+pub const DEFAULT_CHUNK_BYTES: I64 = 400
+
+/// Default overlap between adjacent chunks in bytes.
+pub const DEFAULT_CHUNK_OVERLAP: I64 = 64
+
+@NoGC
+fun FoldAsciiByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		b + 32u8
+	} else {
+		b
+	}
+}
+
+@NoGC
+fun IsSepByte(b: U8) -> Bool {
+	b <= 0x20u8 || b == b',' || b == b'.' || b == b';' || b == b':' || b == b'!' || b == b'?' || b == b'(' || b == b')' || b == b'[' || b == b']' || b == b'{' || b == b'}' || b == b'"' || b == b'\'' || b == b'/' || b == b'\\' || b == b'-' || b == b'_' || b == b'`' || b == b'='
+}
+
+@NoGC
+fun HashMix(seed: U64, byte: U8) -> U64 {
+	let x = seed ^ byte as U64
+	x * 1099511628211u64
+}
+
+@NoGC
+fun AddHashedFeature(var acc: Array[F32, EMBED_DIM], h: U64, weight: F32) {
+	let idx = (h & 63u64) as I64
+	let sign: F32 = if h >> 6u64 & 1u64 == 0u64 { weight } else { 0.0 as F32 - weight }
+	acc[idx] = acc[idx] + sign
+}
+
+/// Computes a deterministic, L2-normalized `EMBED_DIM`-dimensional local embedding
+/// using signed random projection over ASCII-folded byte 1/2/3-grams and word tokens.
+pub fun EmbedText(text: String) -> List[F32] {
+	var acc: Array[F32, EMBED_DIM] = Array.Zero()
+	let raw = text.Bytes()
+	let limit = if raw.Len() > MAX_DOC_BYTES { MAX_DOC_BYTES } else { raw.Len() }
+	var tokenHash: U64 = 14695981039346656037u64
+	var tokenLen: I64 = 0
+	var i: I64 = 0
+	for i < limit {
+		let b0 = FoldAsciiByte(raw[i])
+		if IsSepByte(b0) {
+			if tokenLen > 0 {
+				AddHashedFeature(var acc, tokenHash, 2.5 as F32)
+				tokenHash = 14695981039346656037u64
+				tokenLen = 0
+			}
+			i += 1
+			continue
+		}
+		tokenHash = HashMix(tokenHash, b0)
+		tokenLen += 1
+
+		// Unigram feature (light weight keeps rare chars useful for CJK / short tokens).
+		let h1 = HashMix(14695981039346656037u64, b0)
+		AddHashedFeature(var acc, h1, 0.5 as F32)
+
+		// Bigram feature.
+		if i + 1 < limit {
+			let b1 = FoldAsciiByte(raw[i + 1])
+			if !IsSepByte(b1) {
+				let h2 = HashMix(HashMix(2166136261u64, b0), b1)
+				AddHashedFeature(var acc, h2, 1.0 as F32)
+
+				// Trigram feature.
+				if i + 2 < limit {
+					let b2 = FoldAsciiByte(raw[i + 2])
+					if !IsSepByte(b2) {
+						let h3 = HashMix(HashMix(HashMix(3759247821u64, b0), b1), b2)
+						AddHashedFeature(var acc, h3, 1.5 as F32)
+					}
+				}
+			}
+		}
+		i += 1
+	}
+	if tokenLen > 0 {
+		AddHashedFeature(var acc, tokenHash, 2.5 as F32)
+	}
+
+	var normSq: F64 = 0.0
+	i = 0
+	for i < EMBED_DIM {
+		let v = acc[i] as F64
+		normSq += v * v
+		i += 1
+	}
+	let out = List[F32].WithCapacity(EMBED_DIM)
+	if normSq <= 0.0 {
+		i = 0
+		for i < EMBED_DIM {
+			out.Push(0.0 as F32)
+			i += 1
+		}
+		return out
+	}
+	let invNorm = (1.0 / math.Sqrt(normSq)) as F32
+	i = 0
+	for i < EMBED_DIM {
+		out.Push(acc[i] * invNorm)
+		i += 1
+	}
+	out
+}
+
+@NoGC
+fun AlignUtf8Back(bs: Slice[U8], pos: I64, floor: I64) -> I64 {
+	var p = pos
+	for p > floor && p < bs.Len() && bs[p] & 0xC0u8 == 0x80u8 {
+		p -= 1
+	}
+	p
+}
+
+@NoGC
+fun AlignUtf8Forward(bs: Slice[U8], pos: I64, ceil: I64) -> I64 {
+	var p = pos
+	for p < ceil && bs[p] & 0xC0u8 == 0x80u8 {
+		p += 1
+	}
+	p
+}
+
+/// Splits `text` into bounded, UTF-8-safe overlapping chunks.
+///
+/// Enforces `MAX_DOC_BYTES` and `MAX_CHUNKS_PER_DOC` prior to allocation.
+pub fun SplitChunks(text: String, chunkBytes: I64, overlapBytes: I64) -> List[String] {
+	let trimmed = text.Trim()
+	if trimmed.Len() == 0 { return [] }
+	let raw = trimmed.Bytes()
+	let total = if raw.Len() > MAX_DOC_BYTES { MAX_DOC_BYTES } else { raw.Len() }
+	let size = if chunkBytes < 64 { DEFAULT_CHUNK_BYTES } else { chunkBytes }
+	var ov = if overlapBytes < 0 { 0 } else { overlapBytes }
+	if ov >= size / 2 {
+		ov = size / 2
+	}
+	let chunks: List[String] = []
+	var start: I64 = 0
+	for start < total && chunks.Len() < MAX_CHUNKS_PER_DOC {
+		var end = start + size
+		if end >= total {
+			end = total
+		} else {
+			end = AlignUtf8Back(raw, end, start + 1)
+			// Prefer breaking on whitespace near the tail of the chunk for cleaner snippets.
+			let lookbackFloor = start + size / 2
+			var ws = end
+			for ws > lookbackFloor {
+				let b = raw[ws - 1]
+				if b == b'\n' || b == b' ' || b == b'\t' || b == b'\r' {
+					end = ws
+					break
+				}
+				ws -= 1
+			}
+		}
+		let piece = String.FromBytes(raw[start..end]).Trim()
+		if piece.Len() > 0 {
+			chunks.Push(piece)
+		}
+		if end >= total { break }
+		var nextStart = end - ov
+		if nextStart <= start {
+			nextStart = end
+		} else {
+			nextStart = AlignUtf8Forward(raw, nextStart, end)
+		}
+		if nextStart <= start {
+			nextStart = end
+		}
+		start = nextStart
+	}
+	chunks
+}
+
+/// Truncates `text` to at most `maxBytes` without splitting a UTF-8 code point.
+pub fun ClipSnippet(text: String, maxBytes: I64) -> String {
+	let cleaned = text.Trim()
+	if maxBytes <= 0 { return "" }
+	let raw = cleaned.Bytes()
+	if raw.Len() <= maxBytes { return cleaned }
+	let end = AlignUtf8Back(raw, maxBytes, 0)
+	if end <= 0 { return "" }
+	String.FromBytes(raw[0..end])
+}
