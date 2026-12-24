@@ -1,7 +1,7 @@
 [package]
 name = "local-ai-desk"
 version = "0.1.0"
-lin = ">=0.20.0"
+lin = ">=0.21.0"
 entry = "src"
 description = "Cross-platform local AI RAG + MCP desktop showcase built on grove.desktop, grove-webview, dialogs, agent, vec-index, mcp, and kv."
 description_zh = "基于 grove.desktop、grove-webview、dialogs、agent、vec-index、mcp 与 kv 构建的跨平台本地 AI RAG + MCP 桌面样板应用。"
