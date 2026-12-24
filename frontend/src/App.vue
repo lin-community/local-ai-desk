@@ -160,7 +160,7 @@ onMounted(async () => {
         <div class="brand-mark">L</div>
         <div>
           <div class="brand-title">Local AI Desk</div>
-          <div class="brand-sub">grove.desktop · grove-webview · vec-index · mcp · agent</div>
+          <div class="brand-sub">grove.webview · grove-webview · vec-index · mcp · agent</div>
         </div>
       </div>
 

@@ -8,10 +8,10 @@ description_zh = "基于 grove.webview、grove-webview、dialogs、agent、vec-i
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/grove" = ">=0.4.3"
-grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.3.0" }
+"lin-community/grove" = ">=0.5.2"
+grove_webview = { pkg = "lin-community/grove-webview", version = ">=0.4.0" }
 "lin-community/dialogs" = ">=0.1.1"
 "lin-community/agent" = ">=0.1.0"
-vec_index = { pkg = "lin-community/vec-index", version = ">=0.1.0" }
+vec_index = { pkg = "lin-community/vec-index", version = ">=0.2.2" }
 "lin-community/mcp" = ">=0.1.0"
-"lin-community/kv" = ">=0.1.0"
+"lin-community/kv" = ">=0.2.2"

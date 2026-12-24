@@ -6,7 +6,7 @@
 
 ## 核心架构
 
-- **桌面壳层**：`grove.webview`（纯 Lin 环回服务，仅绑 `127.0.0.1:0`，256-bit CSPRNG 启动令牌恒定时间校验，严格校验环回 `Host`/`Origin`）+ `grove-webview@0.3.0`（WebView2 / WKWebView / WebKit2GTK 薄 FFI 驱动，禁用 `allowHttpsRemote`）。
+- **桌面壳层**：`grove.webview`（纯 Lin 环回服务，仅绑 `127.0.0.1:0`，256-bit CSPRNG 启动令牌恒定时间校验，严格校验环回 `Host`/`Origin`）+ `grove-webview@0.4.0`（WebView2 / WKWebView / WebKit2GTK 薄 FFI 驱动，禁用 `allowHttpsRemote`）。
 - **Fail-Closed 能力白名单**：启动时仅显式授予 `Capability.Dialogs` 与 `Capability.FsRead`；其余能力（`FsWrite` / `NetHttp` / `Clipboard`）默认拒绝。
 - **本地 RAG 检索**：使用确定性本地字符 n-gram 嵌入向量写入 `vec-index`（`HnswIndex`，余弦距离），文档元数据经 `kv` 持久化。
 - **MCP 与 Agent 门禁**：`mcp.McpServer` 注册 `rag.search` / `kv.read` / `fs.open_dialog`，默认全部关闭；未显式开启时严格 Fail-Closed 拒收调用。

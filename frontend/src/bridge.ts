@@ -1,7 +1,7 @@
 import type { ChatMessage, DeskStatus, DocSummary, McpToolItem, SearchHit } from './types'
 
 const DEMO_DOCS: DocSummary[] = [
-  { id: 1, title: 'grove-desktop-security.md', path: 'docs/grove-desktop-security.md', chars: 1840, chunks: 3 },
+  { id: 1, title: 'grove-webview-security.md', path: 'docs/grove-webview-security.md', chars: 1840, chunks: 3 },
   { id: 2, title: 'lin-0.20.2-notes.md', path: 'docs/lin-0.20.2-notes.md', chars: 1290, chunks: 2 }
 ]
 

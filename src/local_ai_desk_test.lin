@@ -41,7 +41,7 @@ fun TestConcurrentDeskAndInvokeRace(t: ^testing.Test) {
 		.Some(a) => a
 		.None => return
 	}
-	match desk.IngestDocument("seed.md", "docs/seed.md", "Grove desktop loopback security with launch token verification.") {
+	match desk.IngestDocument("seed.md", "docs/seed.md", "Grove webview loopback security with launch token verification.") {
 		.Ok(_) => {}
 		.Err(e) => {
 			t.Fail("seed ingest failed: " + e.ToString())
@@ -111,7 +111,7 @@ fun TestConcurrentDeskAndInvokeRace(t: ^testing.Test) {
 
 @Test
 fun TestEmbedChunkAndHnswRanking(t: ^testing.Test) {
-	let v = EmbedText("grove desktop security launch token")
+	let v = EmbedText("grove webview security launch token")
 	t.Equal(v.Len(), EMBED_DIM)
 	var sumSq: F64 = 0.0
 	var i: I64 = 0
@@ -387,7 +387,7 @@ fun TestDesktopCapabilitiesAndInvokeSecurity(t: ^testing.Test) {
 	let rIngest = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{
 		id: "6"
 		command: "rag.ingest"
-		argsJson: "{\"title\":\"arch.md\",\"path\":\"docs/arch.md\",\"content\":\"Local AI desk combines grove desktop and vec-index HNSW.\"}"
+		argsJson: "{\"title\":\"arch.md\",\"path\":\"docs/arch.md\",\"content\":\"Local AI desk combines grove.webview and vec-index HNSW.\"}"
 	})
 	t.Assert(rIngest.ok)
 	t.Assert(rIngest.dataJson.Contains("\"arch.md\""))

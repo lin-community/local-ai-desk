@@ -6,7 +6,7 @@ Cross-platform local AI RAG + MCP desktop showcase built with **Lin 0.21.0** (`g
 
 ## Architecture
 
-- **Desktop shell**: `grove.webview` (pure Lin loopback HTTP server bound to `127.0.0.1:0`, 256-bit CSPRNG launch token verified in constant time, strict loopback `Host`/`Origin` enforcement) + `grove-webview@0.3.0` (thin native FFI driver for WebView2 / WKWebView / WebKit2GTK with `allowHttpsRemote = false`).
+- **Desktop shell**: `grove.webview` (pure Lin loopback HTTP server bound to `127.0.0.1:0`, 256-bit CSPRNG launch token verified in constant time, strict loopback `Host`/`Origin` enforcement) + `grove-webview@0.4.0` (thin native FFI driver for WebView2 / WKWebView / WebKit2GTK with `allowHttpsRemote = false`).
 - **Fail-Closed capabilities**: Only `Capability.Dialogs` and `Capability.FsRead` are explicitly granted at startup; `FsWrite`, `NetHttp`, and `Clipboard` stay denied.
 - **RAG retrieval**: Deterministic local character n-gram embeddings indexed inside `vec-index` (`HnswIndex`, cosine distance) with persistent metadata stored via `kv`.
 - **MCP & Agent gate**: `mcp.McpServer` registers local tools (`rag.search`, `kv.read`, `fs.open_dialog`) disabled by default; calls fail closed until explicitly enabled by the user. `agent.ToolRegistry` / `AgentBudgets` enforce hard caps on tool calls and output size.
