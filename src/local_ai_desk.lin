@@ -1,4 +1,4 @@
-//! Cross-platform local AI RAG + MCP desktop showcase built on `grove.desktop`,
+//! Cross-platform local AI RAG + MCP desktop showcase built on `grove.webview`,
 //! `grove-webview`, `dialogs`, `agent`, `vec-index`, `mcp`, and `kv`.
 //!
 //! This package is a showcase application (not registered in `linlang-dev/packages`).

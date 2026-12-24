@@ -1,6 +1,6 @@
 @file:When(BuildTarget.IS_TEST)
 
-import grove.desktop
+import grove.webview
 import grove.err
 import grove_webview
 import std.fs
@@ -20,7 +20,7 @@ fun MustNewDesk(t: ^testing.Test) -> ?LocalAiDesk {
 	}
 }
 
-fun MustNewApp(t: ^testing.Test, desk: LocalAiDesk) -> ?desktop.DesktopApp {
+fun MustNewApp(t: ^testing.Test, desk: LocalAiDesk) -> ?webview.WebViewApp {
 	match NewDesktopApp(desk) {
 		.Ok(a) => .Some(a)
 		.Err(e) => {
@@ -89,7 +89,7 @@ fun TestConcurrentDeskAndInvokeRace(t: ^testing.Test) {
 						}
 					}
 				} else {
-					let resp = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: i.ToString(); command: "desk.status"; argsJson: "{}" })
+					let resp = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{ id: i.ToString(); command: "desk.status"; argsJson: "{}" })
 					if !resp.ok {
 						ok = false
 					}
@@ -359,32 +359,32 @@ fun TestDesktopCapabilitiesAndInvokeSecurity(t: ^testing.Test) {
 	let tok = app.LaunchToken()
 
 	// Wrong / missing launch token rejected.
-	let rMissing = app.DispatchInvoke("", "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "1"; command: "desk.status"; argsJson: "{}" })
+	let rMissing = app.DispatchInvoke("", "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{ id: "1"; command: "desk.status"; argsJson: "{}" })
 	t.Assert(!rMissing.ok)
 	t.Equal(rMissing.error, "forbidden: invalid launch token")
 
-	let rWrong = app.DispatchInvoke("wrong-token", "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "2"; command: "desk.status"; argsJson: "{}" })
+	let rWrong = app.DispatchInvoke("wrong-token", "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{ id: "2"; command: "desk.status"; argsJson: "{}" })
 	t.Assert(!rWrong.ok)
 	t.Equal(rWrong.error, "forbidden: invalid launch token")
 
 	// Non-loopback Host rejected.
-	let rHost = app.DispatchInvoke(tok, "evil.com", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "3"; command: "desk.status"; argsJson: "{}" })
+	let rHost = app.DispatchInvoke(tok, "evil.com", "http://127.0.0.1:8080", webview.InvokeRequest{ id: "3"; command: "desk.status"; argsJson: "{}" })
 	t.Assert(!rHost.ok)
 	t.Equal(rHost.error, "forbidden: non-loopback host")
 
 	// Cross-origin Origin rejected.
-	let rOrigin = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://evil.com", desktop.InvokeRequest{ id: "4"; command: "desk.status"; argsJson: "{}" })
+	let rOrigin = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://evil.com", webview.InvokeRequest{ id: "4"; command: "desk.status"; argsJson: "{}" })
 	t.Assert(!rOrigin.ok)
 	t.Equal(rOrigin.error, "forbidden: disallowed origin")
 
 	// Valid IPC end-to-end across commands matching frontend/src/bridge.ts.
-	let rStatus = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "5"; command: "desk.status"; argsJson: "{}" })
+	let rStatus = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{ id: "5"; command: "desk.status"; argsJson: "{}" })
 	t.Assert(rStatus.ok)
 	t.Assert(rStatus.dataJson.Contains("\"allowHttpsRemote\":false"))
 	t.Assert(rStatus.dataJson.Contains("\"dialogs\""))
 	t.Assert(rStatus.dataJson.Contains("\"fs:read\""))
 
-	let rIngest = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+	let rIngest = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{
 		id: "6"
 		command: "rag.ingest"
 		argsJson: "{\"title\":\"arch.md\",\"path\":\"docs/arch.md\",\"content\":\"Local AI desk combines grove desktop and vec-index HNSW.\"}"
@@ -392,11 +392,11 @@ fun TestDesktopCapabilitiesAndInvokeSecurity(t: ^testing.Test) {
 	t.Assert(rIngest.ok)
 	t.Assert(rIngest.dataJson.Contains("\"arch.md\""))
 
-	let rList = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "7"; command: "rag.list"; argsJson: "{}" })
+	let rList = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{ id: "7"; command: "rag.list"; argsJson: "{}" })
 	t.Assert(rList.ok)
 	t.Assert(rList.dataJson.Contains("\"arch.md\""))
 
-	let rSearch = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+	let rSearch = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{
 		id: "8"
 		command: "rag.search"
 		argsJson: "{\"query\":\"HNSW\",\"topK\":3}"
@@ -404,11 +404,11 @@ fun TestDesktopCapabilitiesAndInvokeSecurity(t: ^testing.Test) {
 	t.Assert(rSearch.ok)
 	t.Assert(rSearch.dataJson.Contains("\"arch.md\""))
 
-	let rMcpList = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{ id: "9"; command: "mcp.list"; argsJson: "{}" })
+	let rMcpList = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{ id: "9"; command: "mcp.list"; argsJson: "{}" })
 	t.Assert(rMcpList.ok)
 	t.Assert(rMcpList.dataJson.Contains("\"rag.search\""))
 
-	let rMcpSet = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+	let rMcpSet = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{
 		id: "10"
 		command: "mcp.set_enabled"
 		argsJson: "{\"name\":\"rag.search\",\"enabled\":true}"
@@ -416,7 +416,7 @@ fun TestDesktopCapabilitiesAndInvokeSecurity(t: ^testing.Test) {
 	t.Assert(rMcpSet.ok)
 	t.Assert(rMcpSet.dataJson.Contains("\"enabled\":true"))
 
-	let rChat = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+	let rChat = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{
 		id: "11"
 		command: "chat.ask"
 		argsJson: "{\"message\":\"What does local AI desk combine?\",\"topK\":2}"
@@ -449,7 +449,7 @@ fun TestWebViewConfigSecurityAndDialogsGate(t: ^testing.Test) {
 	t.Assert(rt.backend.Len() > 0)
 
 	// Gate test: denied app (without Capability.Dialogs) must reject immediately.
-	let bareApp = match desktop.DesktopApp.New(desktop.WindowOptions{ title: "Bare" }) {
+	let bareApp = match webview.WebViewApp.New(webview.WindowOptions{ title: "Bare" }) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("bare app creation failed: " + e.ToString())
@@ -471,7 +471,7 @@ fun TestWebViewConfigSecurityAndDialogsGate(t: ^testing.Test) {
 		.None => return
 	}
 	let tok = app.LaunchToken()
-	let rDlg = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", desktop.InvokeRequest{
+	let rDlg = app.DispatchInvoke(tok, "127.0.0.1:8080", "http://127.0.0.1:8080", webview.InvokeRequest{
 		id: "dlg-1"
 		command: "dialogs.open_files"
 		argsJson: "{\"title\":\"Import\"}"
@@ -489,7 +489,7 @@ fun TestHeadlessRunDesktopWithMockDriver(t: ^testing.Test) {
 		.Some(d) => d
 		.None => return
 	}
-	let drv = desktop.MockWebViewDriver.New()
+	let drv = webview.MockWebViewDriver.New()
 	match RunDesktop(desk, drv, "") {
 		.Ok(_) => {}
 		.Err(e) => {

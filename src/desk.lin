@@ -1,4 +1,4 @@
-//! Desktop shell assembly combining `grove.desktop`, `grove_webview`, and `dialogs`.
+//! Desktop shell assembly combining `grove.webview`, `grove_webview`, and `dialogs`.
 //!
 //! Security defaults (Fail-Closed):
 //! - Grants ONLY `Capability.Dialogs` and `Capability.FsRead` (`FsWrite`, `NetHttp`, `Clipboard` denied).
@@ -7,7 +7,7 @@
 //!   structured errors gracefully when native `libtinyfiledialogs` is unavailable.
 
 import dialogs
-import grove.desktop
+import grove.webview
 import grove.err
 import grove_webview
 
@@ -26,7 +26,7 @@ pub fun ProbeWebViewRuntime() -> grove_webview.RuntimeStatus {
 	grove_webview.ProbeRuntimeWith(BuildWebViewConfig())
 }
 
-fun CollectGrantedCapabilities(app: desktop.DesktopApp) -> List[String] {
+fun CollectGrantedCapabilities(app: webview.WebViewApp) -> List[String] {
 	let caps: List[String] = []
 	if app.HasCapability(.Dialogs) {
 		caps.Push("dialogs")
@@ -49,7 +49,7 @@ fun CollectGrantedCapabilities(app: desktop.DesktopApp) -> List[String] {
 /// Opens a native multi-file chooser strictly gated behind `Capability.Dialogs`.
 ///
 /// Returns a structured `GroveError` when denied or when `libtinyfiledialogs` is missing.
-pub fun OpenFilesWithGate(app: desktop.DesktopApp, title: String) -> List[String] ! err.GroveError {
+pub fun OpenFilesWithGate(app: webview.WebViewApp, title: String) -> List[String] ! err.GroveError {
 	if !app.HasCapability(.Dialogs) {
 		return .Err(err.GroveError.New(.InvalidInput, "dialogs.open_files", "forbidden: Capability.Dialogs not granted"))
 	}
@@ -61,11 +61,11 @@ pub fun OpenFilesWithGate(app: desktop.DesktopApp, title: String) -> List[String
 	}
 }
 
-/// Builds a `desktop.DesktopApp` with least-privilege capabilities, all IPC commands
+/// Builds a `webview.WebViewApp` with least-privilege capabilities, all IPC commands
 /// matching `frontend/src/bridge.ts`, and optional SPA static mount.
-pub fun NewDesktopAppWithSpa(desk: LocalAiDesk, spaDir: String) -> desktop.DesktopApp ! err.GroveError {
+pub fun NewDesktopAppWithSpa(desk: LocalAiDesk, spaDir: String) -> webview.WebViewApp ! err.GroveError {
 	let wvCfg = BuildWebViewConfig()
-	var app = try desktop.DesktopApp.New(desktop.WindowOptions{
+	var app = try webview.WebViewApp.New(webview.WindowOptions{
 		title: "Local AI Desk"
 		width: 1280
 		height: 820
@@ -157,14 +157,14 @@ pub fun NewDesktopAppWithSpa(desk: LocalAiDesk, spaDir: String) -> desktop.Deskt
 	.Ok(app)
 }
 
-/// Builds a `desktop.DesktopApp` with default capabilities and IPC commands (no static SPA mount).
-pub fun NewDesktopApp(desk: LocalAiDesk) -> desktop.DesktopApp ! err.GroveError {
+/// Builds a `webview.WebViewApp` with default capabilities and IPC commands (no static SPA mount).
+pub fun NewDesktopApp(desk: LocalAiDesk) -> webview.WebViewApp ! err.GroveError {
 	NewDesktopAppWithSpa(desk, "")
 }
 
 /// Runs the desktop shell against `driver` (`MockWebViewDriver` in headless CI or
 /// `grove_webview.NativeDriverWith(BuildWebViewConfig())` at runtime).
-pub fun RunDesktop(desk: LocalAiDesk, driver: dyn desktop.WebViewDriver, spaDir: String) -> Unit ! err.GroveError {
+pub fun RunDesktop(desk: LocalAiDesk, driver: dyn webview.WebViewDriver, spaDir: String) -> Unit ! err.GroveError {
 	let app = try NewDesktopAppWithSpa(desk, spaDir)
 	app.RunWith(driver)
 }

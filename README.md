@@ -1,24 +1,24 @@
 # Local AI Desk
 
-Cross-platform local AI RAG + MCP desktop showcase built with **Lin 0.20.2** (`grove.desktop` + `grove-webview` + `dialogs` + `agent` + `vec-index` + `mcp` + `kv`) and a lightweight **Vue 3 + TypeScript + Vite** frontend styled with **Lin Cyan Editorial** (light / dark dual theme synced via `localStorage['lin-doc-theme']`).
+Cross-platform local AI RAG + MCP desktop showcase built with **Lin 0.21.0** (`grove.webview` + `grove-webview` + `dialogs` + `agent` + `vec-index` + `mcp` + `kv`) and a lightweight **Vue 3 + TypeScript + Vite** frontend styled with **Lin Cyan Editorial** (light / dark dual theme synced via `localStorage['lin-doc-theme']`).
 
 > Showcase application — intentionally **not** registered in `linlang-dev/packages`.
 
 ## Architecture
 
-- **Desktop shell**: `grove.desktop` (pure Lin loopback HTTP server bound to `127.0.0.1:0`, 256-bit CSPRNG launch token verified in constant time, strict loopback `Host`/`Origin` enforcement) + `grove-webview@0.1.0` (thin native FFI driver for WebView2 / WKWebView / WebKit2GTK with `allowHttpsRemote = false`).
+- **Desktop shell**: `grove.webview` (pure Lin loopback HTTP server bound to `127.0.0.1:0`, 256-bit CSPRNG launch token verified in constant time, strict loopback `Host`/`Origin` enforcement) + `grove-webview@0.3.0` (thin native FFI driver for WebView2 / WKWebView / WebKit2GTK with `allowHttpsRemote = false`).
 - **Fail-Closed capabilities**: Only `Capability.Dialogs` and `Capability.FsRead` are explicitly granted at startup; `FsWrite`, `NetHttp`, and `Clipboard` stay denied.
 - **RAG retrieval**: Deterministic local character n-gram embeddings indexed inside `vec-index` (`HnswIndex`, cosine distance) with persistent metadata stored via `kv`.
 - **MCP & Agent gate**: `mcp.McpServer` registers local tools (`rag.search`, `kv.read`, `fs.open_dialog`) disabled by default; calls fail closed until explicitly enabled by the user. `agent.ToolRegistry` / `AgentBudgets` enforce hard caps on tool calls and output size.
 - **Native dialogs**: File picker delegates to `dialogs` only when `Capability.Dialogs` is granted, returning structured errors when native `libtinyfiledialogs` is unavailable.
-- **Headless CI**: All backend tests and `--race` run cleanly via `grove.desktop.MockWebViewDriver` with **zero Xvfb / GUI display dependency**.
+- **Headless CI**: All backend tests and `--race` run cleanly via `grove.webview.MockWebViewDriver` with **zero Xvfb / GUI display dependency**.
 
 ## Framework-Agnostic JS Bridge (React 10-Line Example)
 
-The `window.__lin.invoke(cmd, args)` bridge injected by `grove.desktop` is completely framework-agnostic (works with Vue, React, Solid, or vanilla JS). Note that `grove.desktop`'s built-in `BridgeScript()` already unwraps `{ ok, dataJson, error }` and throws on failure:
+The `window.__lin.invoke(cmd, args)` bridge injected by `grove.webview` is completely framework-agnostic (works with Vue, React, Solid, or vanilla JS). Note that `grove.webview`'s built-in `BridgeScript()` already unwraps `{ ok, dataJson, error }` and throws on failure:
 
 ```tsx
-// Works in React / Vue / Solid / vanilla JS with grove.desktop's bridge:
+// Works in React / Vue / Solid / vanilla JS with grove.webview's bridge:
 async function invokeLin<T>(cmd: string, args?: unknown): Promise<T> {
   if (!window.__lin?.invoke) throw new Error('Lin desktop bridge unavailable');
   return (await window.__lin.invoke(cmd, args ?? {})) as T;
@@ -35,7 +35,7 @@ export async function searchDocs(query: string) {
 
 ## Development & Verification
 
-### Backend (Lin 0.20.2)
+### Backend (Lin 0.21.0)
 
 ```sh
 lin fetch .
